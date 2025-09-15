@@ -1,19 +1,22 @@
 package com.minidb.engine;
 
-
-
 import com.minidb.storage.BufferPool;
 import com.minidb.storage.FileManager;
 import com.minidb.storage.Page;
 import com.minidb.utils.Condition;
+
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * StorageEngine
+ * - 对上提供基于表的插入/查询/删除接口
+ * - 对下使用 FileManager + BufferPool + Page（页式持久化 + 缓存）
+ */
 public class StorageEngine {
-    // References to the lower-level storage components and catalog
-    private BufferPool bufferPool;
-    private FileManager fileManager;
-    private CatalogManager catalogManager;
+    private final BufferPool bufferPool;
+    private final FileManager fileManager;
+    private final CatalogManager catalogManager;
 
     public StorageEngine(BufferPool bufferPool, FileManager fileManager, CatalogManager catalogManager) {
         this.bufferPool = bufferPool;
@@ -21,89 +24,93 @@ public class StorageEngine {
         this.catalogManager = catalogManager;
     }
 
-    // Insert a new record (list of values) into the given table. Returns 1 if inserted, 0 if failed.
+    /** 插入一条记录（values），返回 1=成功，0=失败 */
     public int insertRecord(String tableName, List<String> values, List<String> columnOrder) {
-        // Ensure the table has at least one page
+        // 确保表至少有一页
         if (fileManager.getPageCount(tableName) == 0) {
             Page newPage = fileManager.allocatePage(tableName);
-            bufferPool.addPage(tableName, newPage);
+            bufferPool.putPage(tableName, newPage);   // ← 注意这里
         }
-        // Get the last page in the table
+
+        // 获取最后一页
         int lastPageId = fileManager.getPageCount(tableName) - 1;
         Page page = bufferPool.getPage(tableName, lastPageId);
-        // If the last page is full, allocate a new page
-        if (page.isFull()) {
+
+        // 如果最后一页满了，分配新页
+        if (pageAddWouldFail(page)) {
             Page newPage = fileManager.allocatePage(tableName);
-            bufferPool.addPage(tableName, newPage);
+            bufferPool.putPage(tableName, newPage);   // ← 注意这里
             page = newPage;
         }
-        // Reorder values to match table schema if a specific column order was provided
-        List<String> recordValues;
+
+        // 根据 schema 重排列（如果提供了 columnOrder）
+        List<String> toWrite;
         if (columnOrder != null && !columnOrder.isEmpty()) {
-            List<String> tableCols = catalogManager.getColumns(tableName);
-            recordValues = new ArrayList<>(tableCols.size());
-            // Initialize placeholder list
-            for (int i = 0; i < tableCols.size(); i++) {
-                recordValues.add(null);
-            }
+            List<String> schema = catalogManager.getColumns(tableName);
+            toWrite = new ArrayList<>(schema.size());
+            for (int i = 0; i < schema.size(); i++) toWrite.add("");
             for (int i = 0; i < columnOrder.size(); i++) {
-                String colName = columnOrder.get(i);
-                int idx = tableCols.indexOf(colName);
-                recordValues.set(idx, values.get(i));
-            }
-            // If any unspecified columns (should not happen if insert covers all columns), set as empty
-            for (int i = 0; i < recordValues.size(); i++) {
-                if (recordValues.get(i) == null) {
-                    recordValues.set(i, "");
-                }
+                int idx = schema.indexOf(columnOrder.get(i));
+                toWrite.set(idx, values.get(i));
             }
         } else {
-            // If no specific column order, assume values align with table schema order
-            recordValues = new ArrayList<>(values);
+            toWrite = new ArrayList<>(values);
         }
-        boolean ok = page.addRecord(recordValues);
+
+        boolean ok = page.addRecord(toWrite);
         return ok ? 1 : 0;
     }
 
-    // Retrieve all records from the table (returns a list of records, each record is a list of values)
+    /** 全表扫描（返回所有记录的副本） */
     public List<List<String>> selectAllRecords(String tableName) {
-        List<List<String>> result = new ArrayList<>();
-        int pageCount = fileManager.getPageCount(tableName);
-        for (int pid = 0; pid < pageCount; pid++) {
-            Page page = bufferPool.getPage(tableName, pid);
-            for (List<String> record : page.getRecords()) {
-                result.add(new ArrayList<>(record));
-            }
+        List<List<String>> out = new ArrayList<>();
+        int n = fileManager.getPageCount(tableName);
+        for (int pid = 0; pid < n; pid++) {
+            Page p = bufferPool.getPage(tableName, pid);
+            for (List<String> rec : p.getRecords()) out.add(new ArrayList<>(rec));
         }
-        return result;
+        return out;
     }
 
-    // Delete records from the table that match the given condition. Returns number of records deleted.
-    public int deleteRecords(String tableName, Condition condition) {
-        int deletedCount = 0;
-        int pageCount = fileManager.getPageCount(tableName);
-        for (int pid = 0; pid < pageCount; pid++) {
-            Page page = bufferPool.getPage(tableName, pid);
-            if (condition == null) {
-                // Delete all records on this page
-                int count = page.getRecords().size();
-                if (count > 0) {
-                    page.getRecords().clear();
-                    page.setDirty(true);
-                    deletedCount += count;
+    /** 条件删除，返回删除条数 */
+    public int deleteRecords(String tableName, Condition cond) {
+        int del = 0;
+        int n = fileManager.getPageCount(tableName);
+        for (int pid = 0; pid < n; pid++) {
+            Page p = bufferPool.getPage(tableName, pid);
+            if (cond == null) {
+                int c = p.getRecords().size();
+                if (c > 0) {
+                    p.getRecords().clear();
+                    p.setDirty(true);
+                    del += c;
                 }
             } else {
-                List<List<String>> records = page.getRecords();
-                int initialSize = records.size();
-                // Remove any record that satisfies the condition
-                records.removeIf(rec -> catalogManager.evaluateCondition(tableName, condition, rec));
-                int newSize = records.size();
-                if (newSize < initialSize) {
-                    page.setDirty(true);
-                    deletedCount += (initialSize - newSize);
+                var recs = p.getRecords();
+                int before = recs.size();
+                recs.removeIf(r -> catalogManager.evaluateCondition(tableName, cond, r));
+                if (recs.size() < before) {
+                    p.setDirty(true);
+                    del += (before - recs.size());
                 }
             }
         }
-        return deletedCount;
+        return del;
+    }
+
+    // —— 辅助：以当前页能否再插入来近似判断“页满” ——
+    private boolean pageAddWouldFail(Page p) {
+        // 这里不直接暴露 Page 的“容量”，而是尝试用一个极小记录估计是否接近满。
+        // 更严谨做法：让 Page 提供 isFull() 接口；如果你已实现，直接改为 p.isFull()。
+        List<String> tiny = List.of("x");
+        // 先尝试添加，再回滚（避免改变状态）
+        boolean ok = p.addRecord(tiny);
+        if (ok) {
+            // 回滚
+            p.getRecords().remove(p.getRecords().size() - 1);
+            // 脏标记可能被置位，回退
+            p.setDirty(false);
+        }
+        return !ok;
     }
 }

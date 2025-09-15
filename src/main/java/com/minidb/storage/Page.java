@@ -1,71 +1,84 @@
 package com.minidb.storage;
 
+import com.minidb.utils.Constants;
+
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
 public class Page {
-    // Unique page identifier within its table
-    private int id;
-    // Maximum number of records this page can hold (capacity in number of records)
-    private int capacity;
-    // List of records stored in this page (each record is a list of column values)
-    private List<List<String>> records;
-    // Dirty flag indicating if the page has been modified in memory
+    private final int id;
+    private final String tableName;
     private boolean dirty;
+    private final List<List<String>> records;
 
-    // Constructor for a new empty page with given id and capacity
-    public Page(int id, int capacity) {
+    public Page(int id, String tableName) {
         this.id = id;
-        this.capacity = capacity;
+        this.tableName = tableName;
         this.records = new ArrayList<>();
         this.dirty = false;
     }
 
-    // Copy constructor: create a new Page as a deep copy of an existing page
-    public Page(Page other) {
-        this.id = other.id;
-        this.capacity = other.capacity;
-        this.records = new ArrayList<>();
-        for (List<String> rec : other.records) {
-            // Copy each record (list of values)
-            this.records.add(new ArrayList<>(rec));
-        }
-        // New copy is considered clean
-        this.dirty = false;
-    }
+    public int getId() { return id; }
+    public String getTableName() { return tableName; }
+    public List<List<String>> getRecords() { return records; }
+    public boolean isDirty() { return dirty; }
+    public void setDirty(boolean dirty) { this.dirty = dirty; }
 
-    // Add a new record to this page. Returns true if successful, false if page is already full.
     public boolean addRecord(List<String> record) {
-        if (records.size() >= capacity) {
-            return false;
-        }
+        // 简化：每条记录序列化后长度 < PAGE_SIZE/4
+        int estSize = estimateSize(record);
+        if (getCurrentSize() + estSize > Constants.PAGE_SIZE - 128) return false;
         records.add(new ArrayList<>(record));
-        this.dirty = true;
+        dirty = true;
         return true;
     }
 
-    // Check if the page is full (no more records can be added)
-    public boolean isFull() {
-        return records.size() >= capacity;
+    private int estimateSize(List<String> rec) {
+        int sum = 0;
+        for (String s : rec) sum += (s == null ? 0 : s.length() * 2 + 4);
+        return sum;
     }
 
-    // Mark this page as dirty or clean
-    public void setDirty(boolean dirty) {
-        this.dirty = dirty;
+    private int getCurrentSize() {
+        int size = 0;
+        for (List<String> rec : records) size += estimateSize(rec);
+        return size;
     }
 
-    // Check if this page has unflushed modifications
-    public boolean isDirty() {
-        return dirty;
+    /** 序列化为固定大小字节数组（简单实现） */
+    public byte[] toBytes() {
+        ByteBuffer buf = ByteBuffer.allocate(Constants.PAGE_SIZE);
+        buf.putInt(id);
+        buf.putInt(records.size());
+        for (List<String> rec : records) {
+            buf.putInt(rec.size());
+            for (String v : rec) {
+                byte[] data = v.getBytes();
+                buf.putInt(data.length);
+                buf.put(data);
+            }
+        }
+        return buf.array();
     }
 
-    // Get this page's id
-    public int getId() {
-        return id;
-    }
-
-    // Get all records stored in this page
-    public List<List<String>> getRecords() {
-        return records;
+    /** 从字节数组反序列化 */
+    public static Page fromBytes(byte[] bytes, String tableName) {
+        ByteBuffer buf = ByteBuffer.wrap(bytes);
+        int id = buf.getInt();
+        int count = buf.getInt();
+        Page p = new Page(id, tableName);
+        for (int i = 0; i < count; i++) {
+            int colNum = buf.getInt();
+            List<String> rec = new ArrayList<>();
+            for (int j = 0; j < colNum; j++) {
+                int len = buf.getInt();
+                byte[] data = new byte[len];
+                buf.get(data);
+                rec.add(new String(data));
+            }
+            p.records.add(rec);
+        }
+        return p;
     }
 }

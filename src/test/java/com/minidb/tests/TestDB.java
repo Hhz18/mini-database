@@ -9,7 +9,7 @@ import com.minidb.sql_compiler.SyntaxParser;
 import com.minidb.storage.FileManager;
 import com.minidb.storage.BufferPool;
 import com.minidb.engine.Executor;
-import org.example.sql_compiler.*;
+import com.minidb.sql_compiler.*;
 import com.minidb.utils.Constants;
 
 public class TestDB {

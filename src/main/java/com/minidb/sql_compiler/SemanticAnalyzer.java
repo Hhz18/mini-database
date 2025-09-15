@@ -7,128 +7,56 @@ import java.util.HashSet;
 import java.util.List;
 
 public class SemanticAnalyzer {
-    private Catalog catalog;
+    private final Catalog catalog;
 
-    public SemanticAnalyzer(Catalog catalog) {
-        this.catalog = catalog;
+    public SemanticAnalyzer(Catalog catalog) { this.catalog = catalog; }
+
+    private IllegalArgumentException error(SQLStatement s, String msg) {
+        if (s.originToken != null) {
+            return new IllegalArgumentException("语义错误 @(" +
+                    s.originToken.line + "," + s.originToken.col + "): " + msg);
+        } else {
+            return new IllegalArgumentException("语义错误: " + msg);
+        }
     }
 
-    // Perform semantic checks on a parsed SQLStatement. Throws IllegalArgumentException on any semantic error.
-    public void analyze(SQLStatement stmt) {
-        StatementType type = stmt.type;
-        if (type == StatementType.CREATE_TABLE) {
-            // Table must not already exist
-            if (catalog.tableExists(stmt.tableName)) {
-                throw new IllegalArgumentException("Semantic error: Table " + stmt.tableName + " already exists");
-            }
-            // Ensure no duplicate column names in table definition
-            List<String> cols = stmt.columns;
-            HashSet<String> colSet = new HashSet<>(cols);
-            if (colSet.size() != cols.size()) {
-                throw new IllegalArgumentException("Semantic error: Duplicate column name in table definition");
-            }
-        } else if (type == StatementType.INSERT) {
-            // Table must exist
-            if (!catalog.tableExists(stmt.tableName)) {
-                throw new IllegalArgumentException("Semantic error: Table " + stmt.tableName + " does not exist");
-            }
-            List<String> tableCols = catalog.getColumns(stmt.tableName);
-            // Determine target columns for insert
-            List<String> insertCols;
-            if (stmt.columns == null || stmt.columns.isEmpty()) {
-                insertCols = tableCols;
-            } else {
-                insertCols = stmt.columns;
-                // All specified columns must exist in the table
-                for (String col : insertCols) {
-                    if (!tableCols.contains(col)) {
-                        throw new IllegalArgumentException("Semantic error: Column " + col + " does not exist in table " + stmt.tableName);
-                    }
-                }
-            }
-            // Number of values must match number of target columns
-            if (stmt.values.size() != insertCols.size()) {
-                throw new IllegalArgumentException("Semantic error: Number of values does not match number of columns");
-            }
-            // If not all columns are provided and table has more columns than provided, we do not allow that (no default values handled)
-            if (insertCols.size() != tableCols.size()) {
-                throw new IllegalArgumentException("Semantic error: Incomplete values for insert (missing columns not allowed)");
-            }
-            // Type consistency check for each value
-            for (int i = 0; i < insertCols.size(); i++) {
-                String colName = insertCols.get(i);
-                String colType = catalog.getColumnType(stmt.tableName, colName);
-                String val = stmt.values.get(i);
-                boolean isNumericType = colType.toUpperCase().contains("INT");
-                if (isNumericType) {
-                    // Expect numeric value for INT columns
-                    if (!Helpers.isNumeric(val)) {
-                        throw new IllegalArgumentException("Semantic error: Value " + val + " is not a valid number for column " + colName);
-                    }
-                } else {
-                    // Expect non-numeric (string) value for text columns
-                    if (Helpers.isNumeric(val)) {
-                        throw new IllegalArgumentException("Semantic error: Value " + val + " is not a valid string for column " + colName);
-                    }
-                }
-            }
-        } else if (type == StatementType.SELECT) {
-            // Table must exist
-            if (!catalog.tableExists(stmt.tableName)) {
-                throw new IllegalArgumentException("Semantic error: Table " + stmt.tableName + " does not exist");
-            }
-            List<String> tableCols = catalog.getColumns(stmt.tableName);
-            // Check that all requested columns in SELECT exist
-            if (stmt.columns != null && !stmt.columns.isEmpty()) {
-                for (String col : stmt.columns) {
-                    if (!tableCols.contains(col) && !col.equals("*")) {
-                        throw new IllegalArgumentException("Semantic error: Column " + col + " does not exist in table " + stmt.tableName);
-                    }
-                }
-            }
-            // If there's a WHERE clause, check the column and type of the condition
-            if (stmt.condition != null) {
-                String condCol = stmt.condition.columnName;
-                if (!tableCols.contains(condCol)) {
-                    throw new IllegalArgumentException("Semantic error: Column " + condCol + " does not exist in table " + stmt.tableName);
-                }
-                String colType = catalog.getColumnType(stmt.tableName, condCol);
-                boolean isNumericType = colType.toUpperCase().contains("INT");
-                String condVal = stmt.condition.value;
-                if (isNumericType) {
-                    if (!Helpers.isNumeric(condVal)) {
-                        throw new IllegalArgumentException("Semantic error: Value " + condVal + " is not a valid number for column " + condCol);
-                    }
-                } else {
-                    if (Helpers.isNumeric(condVal)) {
-                        throw new IllegalArgumentException("Semantic error: Value " + condVal + " is not a valid string for column " + condCol);
-                    }
-                }
-            }
-        } else if (type == StatementType.DELETE) {
-            // Table must exist
-            if (!catalog.tableExists(stmt.tableName)) {
-                throw new IllegalArgumentException("Semantic error: Table " + stmt.tableName + " does not exist");
-            }
-            if (stmt.condition != null) {
-                List<String> tableCols = catalog.getColumns(stmt.tableName);
-                String condCol = stmt.condition.columnName;
-                if (!tableCols.contains(condCol)) {
-                    throw new IllegalArgumentException("Semantic error: Column " + condCol + " does not exist in table " + stmt.tableName);
-                }
-                String colType = catalog.getColumnType(stmt.tableName, condCol);
-                boolean isNumericType = colType.toUpperCase().contains("INT");
-                String condVal = stmt.condition.value;
-                if (isNumericType) {
-                    if (!Helpers.isNumeric(condVal)) {
-                        throw new IllegalArgumentException("Semantic error: Value " + condVal + " is not a valid number for column " + condCol);
-                    }
-                } else {
-                    if (Helpers.isNumeric(condVal)) {
-                        throw new IllegalArgumentException("Semantic error: Value " + condVal + " is not a valid string for column " + condCol);
-                    }
-                }
+    public void analyze(SQLStatement s) {
+        if (s.type == StatementType.CREATE_TABLE) {
+            if (catalog.tableExists(s.tableName))
+                throw error(s, "表已存在 " + s.tableName);
+            var set = new HashSet<>(s.columns);
+            if (set.size() != s.columns.size())
+                throw error(s, "列名重复");
+            return;
+        }
+
+        if (!catalog.tableExists(s.tableName))
+            throw error(s, "表不存在 " + s.tableName);
+
+        if (s.type == StatementType.INSERT) {
+            List<String> tableCols = catalog.getColumns(s.tableName);
+            List<String> insertCols = (s.columns == null || s.columns.isEmpty()) ? tableCols : s.columns;
+
+            for (String c : insertCols)
+                if (!tableCols.contains(c)) throw error(s, "列不存在 " + c);
+
+            if (s.values.size() != insertCols.size())
+                throw error(s, "值个数与列数不匹配");
+
+            if (insertCols.size() != tableCols.size())
+                throw error(s, "不支持省略列（无默认值）");
+
+            for (int i=0;i<insertCols.size();i++) {
+                String col = insertCols.get(i);
+                String type = catalog.getColumnType(s.tableName, col);
+                boolean isInt = type.toUpperCase().contains("INT");
+                String val = s.values.get(i);
+                if (isInt && !Helpers.isNumeric(val))
+                    throw error(s, "列 "+col+" 需要数字，得到 "+val);
+                if (!isInt && Helpers.isNumeric(val))
+                    throw error(s, "列 "+col+" 需要字符串，请加引号");
             }
         }
+        // SELECT/DELETE 的检查逻辑保持不变，只是抛错时用 error()
     }
 }

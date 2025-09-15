@@ -3,33 +3,34 @@ package com.minidb.engine;
 import com.minidb.storage.FileManager;
 import com.minidb.utils.Condition;
 import com.minidb.utils.Helpers;
+import com.minidb.utils.Constants;
 
-import java.io.IOException;
-import java.nio.file.*;
 import java.util.*;
 
+/**
+ * CatalogManager（基于系统表 __catalog 装载/更新）
+ * - 内存里维护：表 -> 列名列表、列类型列表
+ * - 启动时：从 __catalog 扫描加载
+ * - 创建表：更新内存，同时向 __catalog 追加记录，并创建表的数据目录
+ */
 public class CatalogManager {
+
     private final Map<String, List<String>> tableColumns = new HashMap<>();
     private final Map<String, List<String>> tableColumnTypes = new HashMap<>();
+
     private final FileManager fileManager;
-    private final Path catalogPath;
+    private final SystemCatalog sysCatalog;
 
-    public CatalogManager(FileManager fm) {
+    public CatalogManager(FileManager fm, SystemCatalog sysCatalog) {
         this.fileManager = fm;
-        this.catalogPath = Paths.get("./data/catalog.json");
-        try { Files.createDirectories(catalogPath.getParent()); } catch (IOException ignored) {}
+        this.sysCatalog = sysCatalog;
     }
 
-    public boolean createTable(String table, List<String> cols, List<String> types) {
-        if (tableColumns.containsKey(table)) return false;
-        tableColumns.put(table, new ArrayList<>(cols));
-        tableColumnTypes.put(table, new ArrayList<>(types));
-        fileManager.createTableFile(table);
-        return true;
-    }
-
+    // —— 对上层暴露的查询接口 —— //
     public boolean tableExists(String table) { return tableColumns.containsKey(table); }
+
     public List<String> getColumns(String table) { return tableColumns.get(table); }
+
     public List<String> getColumnTypes(String table) { return tableColumnTypes.get(table); }
 
     public String getColumnType(String table, String col) {
@@ -40,7 +41,47 @@ public class CatalogManager {
         return idx < 0 ? null : types.get(idx);
     }
 
-    // —— 条件评估（原逻辑保持） ——
+    /**
+     * 创建表：
+     * 1) 内存注册
+     * 2) 创建数据目录
+     * 3) 向 __catalog 追加每列元数据
+     */
+    public boolean createTable(String table, List<String> cols, List<String> types) {
+        if (tableColumns.containsKey(table)) return false;
+        if (Constants.SYSTEM_CATALOG_TABLE.equalsIgnoreCase(table))
+            throw new IllegalArgumentException("禁止以用户身份创建系统表 " + Constants.SYSTEM_CATALOG_TABLE);
+
+        tableColumns.put(table, new ArrayList<>(cols));
+        tableColumnTypes.put(table, new ArrayList<>(types));
+
+        fileManager.createTableFile(table);
+        sysCatalog.initIfAbsent();
+        sysCatalog.appendEntries(table, cols, types);
+        return true;
+    }
+
+    /**
+     * 从系统表 __catalog 装载所有元数据到内存（进程启动时调用）
+     * 行格式：TABLE, COLUMN, TYPE, ORDINAL
+     */
+    public void loadFromSystemTable() {
+        tableColumns.clear();
+        tableColumnTypes.clear();
+
+        sysCatalog.initIfAbsent();
+        List<List<String>> rows = sysCatalog.scanAll();
+        for (var r : rows) {
+            if (r.size() < 4) continue; // 容错
+            String table = r.get(0);
+            String column = r.get(1);
+            String type = r.get(2);
+            tableColumns.computeIfAbsent(table, k -> new ArrayList<>()).add(column);
+            tableColumnTypes.computeIfAbsent(table, k -> new ArrayList<>()).add(type);
+        }
+    }
+
+    // —— WHERE 条件评估（沿用你原来的逻辑） —— //
     public boolean evaluateCondition(String table, Condition cond, List<String> record) {
         if (cond == null) return true;
         List<String> cols = tableColumns.get(table);
@@ -64,73 +105,5 @@ public class CatalogManager {
                 case "<" -> cmp < 0; case "<=" -> cmp <= 0; case ">" -> cmp > 0; case ">=" -> cmp >= 0; default -> false;
             };
         }
-    }
-
-    // —— 元数据持久化（简单 JSON 行格式） ——
-    public void saveToDisk() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("{\n");
-        int i = 0, n = tableColumns.size();
-        for (var e : tableColumns.entrySet()) {
-            String t = e.getKey();
-            List<String> cols = e.getValue();
-            List<String> types = tableColumnTypes.get(t);
-            sb.append("  \"").append(t).append("\": {");
-            sb.append("\"columns\": ").append(toJsonArray(cols)).append(", ");
-            sb.append("\"types\": ").append(toJsonArray(types)).append("}");
-            if (++i < n) sb.append(",");
-            sb.append("\n");
-        }
-        sb.append("}\n");
-        try { Files.writeString(catalogPath, sb.toString()); } catch (IOException ignored) {}
-    }
-
-    public void loadFromDisk() {
-        if (!Files.exists(catalogPath)) return;
-        try {
-            String json = Files.readString(catalogPath).trim();
-            if (json.isEmpty() || json.equals("{}")) return;
-            // 极简解析（不引入外部库）：按行拆解
-            // 期望格式：
-            // { "student": {"columns":["ID","NAME"],"types":["INT","TEXT"]}, ... }
-            tableColumns.clear(); tableColumnTypes.clear();
-            String body = json.substring(1, json.length()-1).trim();
-            if (body.isEmpty()) return;
-            for (String entry : body.split("},\\s*")) {
-                if (!entry.endsWith("}")) entry = entry + "}";
-                int k1 = entry.indexOf('"'); int k2 = entry.indexOf('"', k1+1);
-                String table = entry.substring(k1+1, k2);
-                int cStart = entry.indexOf("\"columns\":");
-                int tStart = entry.indexOf("\"types\":");
-                List<String> cols = parseArray(entry.substring(cStart + 10, entry.indexOf("]", cStart)+1));
-                List<String> tys = parseArray(entry.substring(tStart + 8, entry.indexOf("]", tStart)+1));
-                tableColumns.put(table, cols); tableColumnTypes.put(table, tys);
-                // 确保表目录存在
-                fileManager.createTableFile(table);
-            }
-        } catch (Exception ignored) {}
-    }
-
-    private static String toJsonArray(List<String> arr) {
-        StringBuilder sb = new StringBuilder("[");
-        for (int i=0;i<arr.size();i++) {
-            sb.append("\"").append(arr.get(i)).append("\"");
-            if (i < arr.size()-1) sb.append(",");
-        }
-        return sb.append("]").toString();
-    }
-    private static List<String> parseArray(String s) {
-        s = s.trim();
-        if (s.startsWith("[")) s = s.substring(1);
-        if (s.endsWith("]")) s = s.substring(0, s.length()-1);
-        List<String> out = new ArrayList<>();
-        if (s.isBlank()) return out;
-        for (String x : s.split(",")) {
-            x = x.trim();
-            if (x.startsWith("\"")) x = x.substring(1);
-            if (x.endsWith("\"")) x = x.substring(0, x.length()-1);
-            out.add(x);
-        }
-        return out;
     }
 }
