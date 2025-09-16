@@ -153,7 +153,13 @@ public class Demo {
 
     /* ================== SQL 执行与调试打印 ================== */
     private String exec(String sql) {
+
         try {
+            sql = sql.trim();
+            if (sql.endsWith(";")) {
+                sql = sql.substring(0, sql.length() - 1);
+            }
+
             if (DEBUG_PLAN) {
                 var toks = new LexicalAnalyzer().tokenize(sql);
                 System.out.println("TOKENS:");
@@ -260,7 +266,8 @@ public class Demo {
 
     /* ================== 断言与输出 ================== */
     private void ok(boolean cond, String ifFail) {
-        if (cond) { passed++; System.out.println("[PASS] " + caller()); }
+        if (cond) { passed++; System.out.println("[PASS] " + caller())
+        ; }
         else { failed++; System.out.println("[FAIL] " + caller() + " -> " + ifFail); }
     }
     private void checkError(String out) {

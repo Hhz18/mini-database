@@ -58,6 +58,16 @@ public class BufferPool {
         }
     }
 
+    /** NEW: 单页刷新接口（满足 flush_page 要求） */
+    public void flushPage(String table, int id) {
+        String k = key(table, id);
+        Page p = cache.get(k);
+        if (p != null && p.isDirty()) {
+            fileManager.writePage(table, p);
+            p.setDirty(false);
+        }
+    }
+
     public void flushAll() {
         for (var e : cache.entrySet()) {
             Page p = e.getValue();
